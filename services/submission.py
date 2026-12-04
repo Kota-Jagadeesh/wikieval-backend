@@ -6,7 +6,7 @@ from itsdangerous import BadData, URLSafeSerializer
 from sqlalchemy.exc import IntegrityError
 
 from model import ContestStatus, Submission, SubmissionStatus, User, db
-from services import editor_prose_delta, mediawiki
+from services import editor_images, editor_prose_delta, mediawiki
 from services.audit import log_review
 from services.eligibility import check_eligibility
 from services.user import ensure_users
@@ -68,6 +68,15 @@ def evaluate_article(contest, article_link, submitter=None):
 
     link = _normalize_link(article_link)
     metadata = mediawiki.process_article(link, contest)
+    try:
+        metadata["image_count"] = editor_images.count_added(
+            link, contest.start_date.isoformat() if contest.start_date else None,
+            contest.end_date.isoformat() if contest.end_date else None,
+            submitter, metadata.get("revision_id"))
+    except Exception:  #here image metadata is unavailable, not zero
+        current_app.logger.warning("Could not calculate added images", exc_info=True)
+        metadata["image_count"] = None
+    metadata["image_count_scope"] = "submitter_campaign"
     check_eligibility(contest, metadata, submitter=submitter)
 
     # Words the submitter authored during the contest window (the per-user delta,
@@ -159,6 +168,15 @@ def import_submission(contest, username, article_link):
         raise ValueError("This article was already imported for this submitter")
 
     metadata = mediawiki.process_article(link, contest)
+    try:
+        metadata["image_count"] = editor_images.count_added(
+            link, contest.start_date.isoformat() if contest.start_date else None,
+            contest.end_date.isoformat() if contest.end_date else None,
+            username.strip(), metadata.get("revision_id"))
+    except Exception:
+        current_app.logger.warning("Could not calculate imported image count", exc_info=True)
+        metadata["image_count"] = None
+    metadata["image_count_scope"] = "submitter_campaign"
     metadata["submitter_contribution"] = _submitter_contribution(
         contest, link, username.strip())
 
