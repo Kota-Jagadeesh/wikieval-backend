@@ -25,6 +25,9 @@ Backend HTTP API for WikiEval.
 | POST | `/api/contests` | user + `can_create_contest` | Create a contest |
 | PUT | `/api/contests/<id>` | organizer | Edit (all fields while pending; organizers/jury only once active) |
 | POST | `/api/contests/<id>/start` | organizer | Start a contest (locks it) |
+| GET | `/api/contests/<id>/child-requests` | user | Child-campaign requests for a group (all for its organizers; own otherwise) |
+| POST | `/api/contests/<id>/child-requests` | user | Request a child campaign under a group |
+| POST | `/api/contests/<id>/child-requests/<rid>/review` | group organizer | Approve / reject a child-campaign request |
 | POST | `/api/contests/<id>/submissions/evaluate` | user | Evaluate an article → info + hash |
 | POST | `/api/contests/<id>/submissions` | user | Submit using the hash |
 | GET | `/api/contests/<id>/submissions` | user | List submissions (own; all for creator/jury/superadmin) |
@@ -299,6 +302,45 @@ username**. Requires login. One row per user who submitted.
 | `401` | not logged in | `{ "error": "Login required" }` |
 | `404` | no such contest | `{ "error": "Contest not found" }` |
 
+## Campaign hierarchy (group / child / individual)
+
+Every contest object carries `is_group` (bool), `parent_id` (int|null),
+`parent_name` (string|null) and `child_count`. Pre-existing contests are
+standalone *individual* campaigns (`is_group: false`, `parent_id: null`).
+
+- A **group** campaign (`is_group: true`) is a parent: it takes **no
+  submissions** (every submission endpoint returns `400`), and its
+  `submission_count` is the sum over its children. Its own rules, scoring,
+  jury and organizers serve as the defaults the client pre-fills when creating
+  a child. A group is **`active` from creation** (listed, never locked; `/start`
+  returns `409`), since it has no submission window of its own.
+- A **child** campaign is an ordinary contest with `parent_id` set; it keeps
+  its own details, submissions, reviews and leaderboard. **Organizers of the
+  parent implicitly organize every child** (edit, start, see all submissions,
+  add on behalf), so a child's organizer can't lock the group out;
+  `effective_organizers` lists own + parent organizers, while `organizers` stays
+  the child's own editable list.
+- `children_start_date` / `children_end_date` on a group are the earliest child
+  start and latest child end (`null` end if any child is open-ended), so the
+  client can bucket a group by what its children are doing; the group's own
+  dates are informational.
+- The hierarchy is two levels: a parent must be a group, and a group can never
+  be a child.
+- Attach, detach and create-child actions are written to the review audit log
+  (`hierarchy contest=… action=… actor=… parent=… previous_parent=…`).
+
+## GET `/api/contests/<id>/children`
+
+A group campaign's child campaigns, oldest first, each as a contest object
+plus per-child aggregates. Public; draft (`pending`) children are shown only to
+superadmins and organizers of the parent or of that child.
+
+| Status | When | Body |
+|--------|------|------|
+| `200` | ok | `{ "children": [ { <contest object>, "submission_count", "accepted_count", "rejected_count", "pending_count", "participant_count" }, ... ] }` |
+| `400` | not a group campaign | `{ "error": "Not a group campaign" }` |
+| `404` | no such contest | `{ "error": "Contest not found" }` |
+
 ## POST `/api/contests`
 
 Create a contest. Requires login **and** `can_create_contest`.
@@ -338,6 +380,11 @@ try-again error rather than accepting an unverifiable article.
 | `401` | not logged in | `{ "error": "Login required" }` |
 | `403` | lacks contest-creation rights | `{ "error": "You do not have contest-creation rights" }` |
 
+`is_group: true` creates a group campaign. `parent_id: <id>` creates a child
+of that group campaign; this needs the caller to be an organizer of the parent
+(else `403`), and such an organizer may create children **without** holding the
+global contest-creation right. Both together is `400`.
+
 ## PUT `/api/contests/<id>`
 
 Edit a contest. **Organizers only** (the creator is always an organizer). While
@@ -354,6 +401,13 @@ any subset of the contest fields.
 | `404` | no such contest | `{ "error": "Contest not found" }` |
 | `409` | active contest, non-editable field | `{ "error": "Contest is locked; only organizers and jury members can be edited" }` |
 
+`parent_id` attaches the contest to a group campaign (or `null` detaches it)
+and stays editable after the contest has started. Attaching requires being an
+organizer of **both** the contest and the target group (`403` otherwise).
+Detaching requires an organizer of the **current parent** group (a child's own
+organizer cannot leave a group on their own). `is_group` cannot be changed
+after creation (ignored).
+
 ## POST `/api/contests/<id>/start`
 
 Start a contest: transitions `pending` → `active` and locks editing.
@@ -366,6 +420,110 @@ Start a contest: transitions `pending` → `active` and locks editing.
 | `403` | not an organizer | `{ "error": "Only a contest organizer can start it" }` |
 | `404` | no such contest | `{ "error": "Contest not found" }` |
 | `409` | already started | `{ "error": "Contest has already been started" }` |
+
+---
+
+## Child-campaign requests
+
+A local organizer asks, from a group campaign's page, for a child campaign
+under it. The requester supplies only the child's **name**, its **local
+organizers** (at least one) and optionally its **jury**; the project, dates,
+timezone, eligibility rules and scoring are copied from the group on approval
+(and the group's jury is used when the request names none). The group's
+organizers (or a superadmin) review the request — the global contest-creation
+right is not involved in asking, and no `/admin` queue is: each group has its
+own list. There is no withdraw/cancel action on a pending request.
+
+**Request object**
+
+```json
+{
+  "id": 1,
+  "parent_id": 7,
+  "parent_name": "Wikipedia Asian Month",
+  "user_id": 12,
+  "username": "LocalOrg",
+  "name": "Asian Month India",
+  "organizers": ["LocalOrg", "Helper"],
+  "jury_members": ["JurorA"],
+  "status": "pending",
+  "reviewed_by": null,
+  "reviewer_username": null,
+  "reviewed_at": null,
+  "rejection_reason": null,
+  "contest_id": null,
+  "contest_name": null,
+  "created_at": "2026-11-06T10:00:00+00:00"
+}
+```
+
+`contest_id` / `contest_name` are set once the request is approved (the child
+campaign that was created).
+
+### GET `/api/contests/<id>/child-requests`
+
+| Status | When | Body |
+|--------|------|------|
+| `200` | ok | `{ "requests": [ <request object>, ... ], "can_review": bool }` |
+| `400` | not a group campaign | `{ "error": "Not a group campaign" }` |
+| `401` | not logged in | `{ "error": "Login required" }` |
+| `404` | no such contest | `{ "error": "Contest not found" }` |
+
+Newest first. An organizer of the group (or a superadmin) gets every request
+with `can_review: true`; any other logged-in user gets only their own requests
+(so they can see whether each is pending, approved or rejected).
+
+### POST `/api/contests/<id>/child-requests`
+
+```json
+{ "name": "Asian Month India", "organizers": ["LocalOrg"], "jury_members": ["JurorA"] }
+```
+
+| Status | When | Body |
+|--------|------|------|
+| `201` | created | the request object (`status: "pending"`) |
+| `400` | not a group; missing name; no organizer; name clashes with an existing child or another pending request (case-insensitive) | `{ "error": "<message>" }` |
+| `401` | not logged in | `{ "error": "Login required" }` |
+| `404` | no such contest | `{ "error": "Contest not found" }` |
+
+Any logged-in user may ask; a rejected request may be re-submitted.
+
+### POST `/api/contests/<id>/child-requests/<rid>/review`
+
+```json
+{ "decision": "approve", "organizers": ["LocalOrg", "Lead"], "jury_members": ["JurorB"] }
+```
+
+or
+
+```json
+{ "decision": "reject", "rejection_reason": "Please coordinate with the Nepal team first" }
+```
+
+`organizers` / `jury_members` are optional on approve: the reviewer may edit
+either list before the child is created (an empty organizer list is refused).
+
+| Status | When | Body |
+|--------|------|------|
+| `200` | reviewed | the updated request object |
+| `400` | bad `decision`, missing `rejection_reason`, empty organizers, or already reviewed | `{ "error": "<message>" }` |
+| `401` | not logged in | `{ "error": "Login required" }` |
+| `403` | not an organizer of the group (a child's own organizer or the requester doesn't count) | `{ "error": "<message>" }` |
+| `404` | no such contest / request, or the request belongs to another group | `{ "error": "<message>" }` |
+
+Approving:
+
+- creates the child campaign (`parent_id` = the group) named as requested,
+  with the group's `project_name`, `start_date`, `end_date`, `timezone`,
+  `eligibility_rules`, `marks_setting_*`, `scoring_parameters` and
+  `reviews_required`, the request's `organizers` and `jury_members` (group jury
+  if none). The requester is the child's creator, so always one of its
+  organizers. The child starts as a draft (`pending`) so its local organizers
+  can adjust it (dates, rules, …) and then `/start` it; it is listed under
+  `/children` to the group's and its own organizers right away, and publicly
+  once started;
+- sets the requester's `can_create_contest` to `true`;
+- writes a `hierarchy … action=create-child` line to the audit log.
 
 ---
 
@@ -431,6 +589,13 @@ If a contest sets `min_reference_count` or `min_word_count` but the correspondin
 stat can't be fetched (XTools unavailable), evaluation returns a `400`
 try-again error instead of accepting the article.
 
+**One article, one participant** — an article can be in a contest only once:
+- if **another participant** already submitted the link, evaluation fails with
+  `400` ("…already been submitted to this contest by another participant…");
+- if the **logged-in user** already submitted it, evaluation still succeeds and
+  the response carries `existing_submission` (below) so the client can offer to
+  keep the existing entry or refresh its stats (see step 2's `update` flag).
+
 **Request body**
 ```json
 { "article_link": "https://hi.wikipedia.org/wiki/भारत" }
@@ -450,13 +615,21 @@ against them (e.g. word count vs `min_word_count`).
     "outgoing_links": 1200, "incoming_links": 9000
   },
   "hash": "<signed token carrying the metadata>",
-  "rules": { "min_word_count": 300, "min_byte_count": 500, "min_reference_count": 3 }
+  "rules": { "min_word_count": 300, "min_byte_count": 500, "min_reference_count": 3 },
+  "existing_submission": {
+    "id": 42, "status": "accepted", "score": 7, "already_reviewed": true,
+    "reviewed_by_username": "SomeJuror", "reviewed_at": "2026-10-20T10:00:00+00:00",
+    "submitted_at": "2026-10-18T09:00:00+00:00"
+  }
 }
 ```
+`existing_submission` is present **only** when the logged-in user already
+submitted this article to this contest.
+
 | Status | When | Body |
 |--------|------|------|
 | `200` | evaluated | info + hash + rules (above) |
-| `400` | empty link, contest not active, non-article namespace, or ineligible for a `new`/`expansion` contest | `{ "error": "<message>" }` |
+| `400` | empty link, contest not active, non-article namespace, ineligible for a `new`/`expansion` contest, or already submitted by another participant | `{ "error": "<message>" }` |
 | `401` | not logged in | `{ "error": "Login required" }` |
 | `404` | no such contest | `{ "error": "Contest not found" }` |
 
@@ -467,21 +640,29 @@ login; the contest must be `active`.
 
 **Request body**
 ```json
-{ "hash": "<the hash returned by /evaluate>" }
+{ "hash": "<the hash returned by /evaluate>", "update": false }
 ```
 The link and metadata are taken from the signed hash; any `article_metadata` in
-the body is ignored.
+the body is ignored. `update` (optional, default `false`) is for the case where
+`/evaluate` returned `existing_submission`: with `update: true` the user's
+existing submission of this article is **updated in place** — its article stats
+are replaced by the fresh evaluation and any **jury review is removed** (status
+back to `pending`, score 0, reviewer/comment/parameter scores cleared) so it is
+reviewed again from scratch. The removal is written to the review audit log.
 
 | Status | When | Body |
 |--------|------|------|
 | `201` | created (status `pending`) | submission object |
-| `400` | missing/invalid hash, hash for a different contest, contest not active, or duplicate article | `{ "error": "<message>" }` |
+| `200` | `update: true` and the user's existing submission was refreshed | submission object |
+| `400` | missing/invalid hash, hash for a different contest, contest not active, article already submitted by another participant, or own duplicate without `update` | `{ "error": "<message>" }` |
 | `401` | not logged in | `{ "error": "Login required" }` |
 | `404` | no such contest | `{ "error": "Contest not found" }` |
 
-A user cannot submit the same article to the same contest twice. The `hash` is a
-signed token (via the app `SECRET_KEY`); tampering with it or its metadata is
-rejected.
+An article can be submitted to a contest **once, by one participant only**.
+This is enforced by the application on every new submission (not by a DB
+constraint, so contests that already contained duplicates before this rule
+are unaffected). The `hash` is a signed token (via the app `SECRET_KEY`);
+tampering with it or its metadata is rejected.
 
 ## GET `/api/contests/<id>/submissions`
 
@@ -495,6 +676,29 @@ everyone else sees only their own. The response also includes the contest's
 | `200` | ok | `{ "rules": { <contest rules> }, "submissions": [ <submission object>, ... ] }` |
 | `401` | not logged in | `{ "error": "Login required" }` |
 | `404` | no such contest | `{ "error": "Contest not found" }` |
+
+## Multiple jury reviews per article
+
+A contest's `reviews_required` (integer ≥ 1, default **1**) sets how many
+jury reviews an article needs before its result is final. Every pre-existing
+contest has 1, which keeps the original rule: the first review is final and only
+its author may edit it.
+
+With 2 or more, each jury member adds their own review (and may edit it later).
+Until the required number is reached the submission stays `pending` with
+`score` 0 (`already_reviewed: false`, `review_count` > 0). Once reached, the
+**majority decision** wins; a **tie** keeps it pending for one more reviewer.
+The final `score` is the **average** of the reviews that agree with the
+decision (rounded to a whole number; `parameter_scores` are averaged per
+parameter, to 2 decimals). Further jury members are blocked once the result
+is final.
+
+Submission objects carry `reviews` (one entry per jury member: `reviewer_id`,
+`reviewer_username`, `decision`, `score`, `parameter_scores`,
+`review_comment`, `reviewed_at`), `review_count` and `reviews_required`. The
+aggregate fields (`status`, `score`, `parameter_scores`, `reviewed_by*`,
+`reviewed_at`, `review_comment` = latest review's comment) are derived from
+`reviews`.
 
 ## POST `/api/submissions/<id>/review`
 
@@ -514,7 +718,7 @@ contest's `jury_members`. The contest creator and superadmins **cannot** review
 | Status | When | Body |
 |--------|------|------|
 | `200` | reviewed | submission object |
-| `400` | invalid `decision`, or already reviewed | `{ "error": "<message>" }` |
+| `400` | invalid `decision`, or the submission already has its required review(s) from other jury members | `{ "error": "<message>" }` |
 | `401` | not logged in | `{ "error": "Login required" }` |
 | `403` | not a jury member | `{ "error": "Only a contest jury member can review submissions" }` |
 | `404` | no such submission | `{ "error": "Submission not found" }` |

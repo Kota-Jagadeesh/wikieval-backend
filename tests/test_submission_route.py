@@ -152,6 +152,61 @@ def test_import_requires_username_and_link(client, db, login_as):
     assert r1.status_code == 400 and r2.status_code == 400
 
 
+ADD_URL = "/api/contests/{}/submissions/add"
+
+
+def test_add_on_behalf_requires_organizer(client, db, login_as):
+    _creator, contest = active_contest(db)
+    make_user(db, "Random")
+    login_as(client, "Random")  # not an organizer
+    resp = client.post(ADD_URL.format(contest.id),
+                       json={"username": "Bob", "article_link": ARTICLE})
+    assert resp.status_code == 403
+
+
+def test_organizer_adds_submission_on_behalf(client, db, login_as):
+    _creator, contest = active_contest(db, creator_name="Org")
+    login_as(client, "Org")  # the creator is an organizer
+    resp = client.post(ADD_URL.format(contest.id),
+                       json={"username": "Bob", "article_link": ARTICLE})
+    body = resp.get_json()
+    assert resp.status_code == 201, body
+    assert body["status"] == "pending" and body["username"] == "Bob"
+    assert body["article_metadata"]["article_title"] == "Cat"
+
+
+def test_add_on_behalf_enforces_eligibility(client, db, login_as):
+    # Contest requires more words than the stub article has -> rejected.
+    _creator, contest = active_contest(db, creator_name="Org",
+                                       eligibility_rules={"min_word_count": 100000})
+    login_as(client, "Org")
+    resp = client.post(ADD_URL.format(contest.id),
+                       json={"username": "Bob", "article_link": ARTICLE})
+    assert resp.status_code == 400
+    assert "words" in resp.get_json()["error"]
+
+
+def test_add_on_behalf_rejects_duplicate(client, db, login_as):
+    _creator, contest = active_contest(db, creator_name="Org")
+    login_as(client, "Org")
+    payload = {"username": "Bob", "article_link": ARTICLE}
+    assert client.post(ADD_URL.format(contest.id), json=payload).status_code == 201
+    assert client.post(ADD_URL.format(contest.id), json=payload).status_code == 400
+
+
+def test_add_on_behalf_works_after_window_closed(client, db, login_as):
+    # The whole point: add a missed article AFTER the campaign ended, without
+    # changing the dates. Normal submission would be blocked; this isn't.
+    _creator, contest = active_contest(db, creator_name="Org",
+                                       start_date="2020-01-01",
+                                       end_date="2020-02-01T00:00:00+00:00")
+    login_as(client, "Org")
+    resp = client.post(ADD_URL.format(contest.id),
+                       json={"username": "Bob", "article_link": ARTICLE})
+    assert resp.status_code == 201, resp.get_json()
+    assert resp.get_json()["status"] == "pending"
+
+
 def test_submit_requires_prior_evaluation(client, db, login_as):
     _creator, contest = active_contest(db)
     make_user(db, "Alice")
@@ -314,3 +369,128 @@ def test_review_requires_login(client, db):
     resp = client.post(f"/api/submissions/{s.id}/review", json={"decision": "accept"})
 
     assert resp.status_code == 401
+
+
+# --- one article per contest (any participant) ---
+
+def test_evaluate_blocks_article_submitted_by_another_participant(client, db, login_as):
+    _creator, contest = active_contest(db)
+    alice = make_user(db, "Alice")
+    make_user(db, "Bob")
+    _submit(contest, alice)
+    login_as(client, "Bob")
+
+    resp = client.post(f"/api/contests/{contest.id}/submissions/evaluate",
+                       json={"article_link": ARTICLE})
+
+    assert resp.status_code == 400
+    assert "another participant" in resp.get_json()["error"]
+
+
+def test_submit_blocks_article_submitted_by_another_participant(client, db, login_as):
+    _creator, contest = active_contest(db)
+    alice = make_user(db, "Alice")
+    make_user(db, "Bob")
+    login_as(client, "Bob")
+    h = _evaluate(client, contest.id)        # Bob evaluates first...
+    _submit(contest, alice)                  # ...Alice submits in the meantime
+
+    resp = client.post(f"/api/contests/{contest.id}/submissions", json={"hash": h})
+
+    assert resp.status_code == 400
+    assert "another participant" in resp.get_json()["error"]
+
+
+def test_evaluate_reports_own_existing_submission(client, db, login_as):
+    _creator, contest = active_contest(db)
+    alice = make_user(db, "Alice")
+    first = _submit(contest, alice)
+    login_as(client, "Alice")
+
+    resp = client.post(f"/api/contests/{contest.id}/submissions/evaluate",
+                       json={"article_link": ARTICLE})
+    body = resp.get_json()
+
+    assert resp.status_code == 200
+    assert body["existing_submission"]["id"] == first.id
+    assert body["existing_submission"]["already_reviewed"] is False
+
+
+def test_submit_without_update_flag_rejects_own_duplicate(client, db, login_as):
+    _creator, contest = active_contest(db)
+    alice = make_user(db, "Alice")
+    _submit(contest, alice)
+    login_as(client, "Alice")
+
+    h = _evaluate(client, contest.id)
+    resp = client.post(f"/api/contests/{contest.id}/submissions", json={"hash": h})
+
+    assert resp.status_code == 400
+    assert "already submitted" in resp.get_json()["error"]
+
+
+def test_submit_with_update_flag_refreshes_and_resets_review(client, db, login_as):
+    from services.submission import review_submission
+
+    creator, contest = active_contest(db)
+    alice = make_user(db, "Alice")
+    first = _submit(contest, alice)
+    review_submission(first, creator.id, "accept", score=7)
+    login_as(client, "Alice")
+
+    h = _evaluate(client, contest.id)
+    resp = client.post(f"/api/contests/{contest.id}/submissions",
+                       json={"hash": h, "update": True})
+    body = resp.get_json()
+
+    assert resp.status_code == 200          # updated, not created
+    assert body["id"] == first.id
+    assert body["status"] == "pending"
+    assert body["score"] == 0
+    assert body["already_reviewed"] is False
+    assert body["reviewed_by_username"] is None
+
+
+def test_import_blocks_article_submitted_by_another_participant(client, db, login_as):
+    _creator, contest = active_contest(db)
+    alice = make_user(db, "Alice")
+    _submit(contest, alice)
+    login_as(client, SUPERADMIN)
+
+    resp = client.post(IMPORT_URL.format(contest.id),
+                       json={"username": "Bob", "article_link": ARTICLE})
+
+    assert resp.status_code == 400
+    assert "another participant" in resp.get_json()["error"]
+
+
+def test_add_on_behalf_blocks_article_submitted_by_another_participant(client, db, login_as):
+    _creator, contest = active_contest(db, creator_name="Org")
+    alice = make_user(db, "Alice")
+    _submit(contest, alice)
+    login_as(client, "Org")
+
+    resp = client.post(ADD_URL.format(contest.id),
+                       json={"username": "Bob", "article_link": ARTICLE})
+
+    assert resp.status_code == 400
+    assert "another participant" in resp.get_json()["error"]
+
+
+def test_second_jury_member_can_review_when_two_required(client, db, login_as):
+    creator, contest = active_contest(db, reviews_required=2, jury_members=["J1", "J2"])
+    # jury User rows are created by create_contest (ensure_users)
+    s = _submit(contest, make_user(db, "Alice"))
+
+    login_as(client, "J1")
+    r1 = client.post(f"/api/submissions/{s.id}/review", json={"decision": "accept", "score": 8})
+    assert r1.status_code == 200
+    assert r1.get_json()["status"] == "pending" and r1.get_json()["review_count"] == 1
+
+    login_as(client, "J2")
+    r2 = client.post(f"/api/submissions/{s.id}/review", json={"decision": "accept", "score": 6})
+    body = r2.get_json()
+    assert r2.status_code == 200
+    assert body["status"] == "accepted" and body["score"] == 7
+    assert [r["reviewer_username"] for r in body["reviews"]] == ["J1", "J2"]
+    assert body["reviews_required"] == 2
